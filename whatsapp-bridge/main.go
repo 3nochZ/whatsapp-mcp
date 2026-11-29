@@ -707,6 +707,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			"status":    "ok",
 			"qr_status": status,
 			"connected": client.IsConnected(),
+			"logged_in": client.IsLoggedIn(),
 		})
 	})
 
@@ -723,7 +724,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if status == "connected" || client.IsConnected() {
+		if status == "connected" || client.IsLoggedIn() {
 			fmt.Fprint(w, `<!doctype html><html><head><title>WhatsApp Connected</title></head><body style="font-family:sans-serif;text-align:center;padding:3rem;"><h1>WhatsApp Connected</h1><p>Your WhatsApp session is active and ready.</p></body></html>`)
 			return
 		}
