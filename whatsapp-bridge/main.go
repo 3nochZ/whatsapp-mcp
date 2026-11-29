@@ -926,35 +926,40 @@ func main() {
 
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
+		// No ID stored, this is a new client, need to pair with phone.
+		// Loop so the container stays healthy and refreshes QR codes until scanned.
+		for {
+			qrChan, _ := client.GetQRChannel(context.Background())
+			err = client.Connect()
+			if err != nil {
+				logger.Errorf("Failed to connect: %v", err)
+				time.Sleep(5 * time.Second)
+				continue
+			}
 
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				setQRState("waiting_for_qr", evt.Code)
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else if evt.Event == "success" {
-				setQRState("connected", "")
-				connected <- true
+			paired := false
+			for evt := range qrChan {
+				if evt.Event == "code" {
+					setQRState("waiting_for_qr", evt.Code)
+					fmt.Println("\nScan this QR code with your WhatsApp app:")
+					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				} else if evt.Event == "success" {
+					setQRState("connected", "")
+					paired = true
+					connected <- true
+					break
+				}
+			}
+
+			if paired {
+				fmt.Println("\nSuccessfully connected and authenticated!")
 				break
 			}
-		}
 
-		// Wait for connection
-		select {
-		case <-connected:
-			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(3 * time.Minute):
 			setQRState("timeout", "")
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
+			logger.Warnf("QR code expired or timed out; refreshing...")
+			client.Disconnect()
+			time.Sleep(2 * time.Second)
 		}
 	} else {
 		// Already logged in, just connect
