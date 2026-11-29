@@ -7,6 +7,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.requests import Request
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -22,8 +23,11 @@ from whatsapp import (
     download_media as whatsapp_download_media
 )
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+# Initialize FastMCP server (disable DNS rebinding protection for reverse-proxied cloud hosting)
+mcp = FastMCP(
+    "whatsapp",
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -308,7 +312,8 @@ async def qr_proxy(request: Request) -> Response:
 
 
 def build_http_app():
-    app = mcp.sse_app()
+    app = mcp.streamable_http_app()
+    app.routes.extend(mcp.sse_app().routes)
     app.routes.extend([
         Route("/health", endpoint=health_check, methods=["GET"]),
         Route("/qr", endpoint=qr_proxy, methods=["GET"]),
@@ -321,7 +326,7 @@ def build_http_app():
 
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
-    if transport == "sse":
+    if transport in {"sse", "streamable-http", "http"}:
         host = os.environ.get("HOST", "0.0.0.0")
         port = int(os.environ.get("PORT", "8000"))
         uvicorn.run(build_http_app(), host=host, port=port)
