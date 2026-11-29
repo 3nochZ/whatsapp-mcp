@@ -1,4 +1,11 @@
+import hmac
+import os
 from typing import List, Dict, Any, Optional
+import httpx
+import uvicorn
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from starlette.requests import Request
 from mcp.server.fastmcp import FastMCP
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
@@ -246,6 +253,77 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "message": "Failed to download media"
         }
 
+class BearerAuthMiddleware:
+    """ASGI middleware enforcing MCP_AUTH_TOKEN on all routes except /health."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") == "/health":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        auth_header = request.headers.get("authorization", "")
+        query_token = request.query_params.get("token", "")
+
+        provided = ""
+        if auth_header.startswith("Bearer "):
+            provided = auth_header[len("Bearer "):].strip()
+        elif query_token:
+            provided = query_token
+
+        if not provided or not hmac.compare_digest(provided, self.token):
+            response = JSONResponse({"error": "Unauthorized"}, status_code=401)
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+async def health_check(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+async def qr_proxy(request: Request) -> Response:
+    bridge_base = os.environ.get("WHATSAPP_BRIDGE_URL", "http://localhost:8080")
+    headers = {}
+    if accept := request.headers.get("accept"):
+        headers["Accept"] = accept
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(f"{bridge_base}/qr", headers=headers)
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/html"),
+        )
+    except httpx.RequestError as exc:
+        return JSONResponse(
+            {"error": f"Bridge unavailable: {exc}"},
+            status_code=503,
+        )
+
+
+def build_http_app():
+    app = mcp.sse_app()
+    app.routes.extend([
+        Route("/health", endpoint=health_check, methods=["GET"]),
+        Route("/qr", endpoint=qr_proxy, methods=["GET"]),
+    ])
+    auth_token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    if auth_token:
+        return BearerAuthMiddleware(app, auth_token)
+    return app
+
+
 if __name__ == "__main__":
-    # Initialize and run the server
-    mcp.run(transport='stdio')
+    transport = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
+    if transport == "sse":
+        host = os.environ.get("HOST", "0.0.0.0")
+        port = int(os.environ.get("PORT", "8000"))
+        uvicorn.run(build_http_app(), host=host, port=port)
+    else:
+        mcp.run(transport="stdio")

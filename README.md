@@ -1,8 +1,10 @@
-# WhatsApp MCP Server
+# WhatsApp MCP server
+
+> **Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).** This fork adds remote deployment support (HTTP/SSE transport, bearer-token authentication, browser-based QR pairing, Docker, and Railway persistent volume packaging) and updates `whatsmeow` for current WhatsApp Web compatibility.
 
 This is a Model Context Protocol (MCP) server for WhatsApp.
 
-With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
+With this server, you can search and read your personal WhatsApp messages (including images, videos, documents, and audio messages), search your contacts, and send messages to individuals or groups. You can also send media files including images, videos, documents, and audio messages.
 
 It connects to your **personal WhatsApp account** directly via the Whatsapp web multidevice API (using the [whatsmeow](https://github.com/tulir/whatsmeow) library). All your messages are stored locally in a SQLite database and only sent to an LLM (such as Claude) when the agent accesses them through tools (which you control).
 
@@ -12,7 +14,30 @@ Here's an example of what you can do when it's connected to Claude.
 
 > To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
 
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+> *Caution:* As with many MCP servers, WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). Prompt injection can lead to private data exfiltration.
+
+## Changes from upstream
+
+This fork preserves all upstream MCP tools and local `stdio` mode while making the following changes for remote hosting and compatibility:
+
+- **Added HTTP/SSE transport and bearer authentication** (`whatsapp-mcp-server/main.py`): Supports `MCP_TRANSPORT=sse` served by `uvicorn` on `0.0.0.0:$PORT`, enforces `MCP_AUTH_TOKEN` via `Authorization: Bearer <token>` (or `?token=<token>`) on all routes except `/health`, and exposes `/health` and `/qr`.
+- **Added web QR pairing and health endpoints** (`whatsapp-bridge/main.go`): Starts the bridge REST server on `:8080` before the QR pairing loop and adds `GET /health` and `GET /qr` (rendering a scannable PNG QR page or JSON).
+- **Updated `whatsmeow` and Go toolchain** (`whatsapp-bridge/go.mod`, `whatsapp-bridge/main.go`): Upgraded `go.mau.fi/whatsmeow` from the pinned March 2025 commit (which failed with `405 Client outdated`) to `v0.0.0-20261127144454-3fe87b230cba` on Go 1.26, and updated `client.Download`, `sqlstore.New`, `container.GetFirstDevice`, `client.GetGroupInfo`, and `client.Store.Contacts.GetContact` to pass `context.Context`.
+- **Added single-container Docker and Railway packaging** (`Dockerfile`, `start.sh`, `.dockerignore`): Packages the CGO-compiled Go bridge, Python MCP server (`uv`), and `ffmpeg` into one container so both runtimes share `/app/whatsapp-bridge/store`.
+- **Removed `stdio`-only assumption**: Remote deployments no longer require local `stdio` pipes or terminal-only QR scanning. (Local `stdio` mode remains the default when `MCP_TRANSPORT` is unset.)
+
+## Cloud deployment (Docker and Railway)
+
+1. **Deploy the container** using the root `Dockerfile` and `start.sh`.
+2. **Attach a persistent volume** mounted at `/app/whatsapp-bridge/store` so `whatsapp.db` (session) and `messages.db` (message history) survive redeploys.
+3. **Set environment variables**:
+   - `MCP_TRANSPORT=sse`
+   - `PORT=8000` (or your platform's assigned port)
+   - `MCP_AUTH_TOKEN=<strong-random-token>`
+4. **Pair WhatsApp**: Open `https://<your-domain>/qr?token=<MCP_AUTH_TOKEN>` in a browser and scan the QR code in **WhatsApp** > **Linked Devices** > **Link a Device**.
+5. **Connect your MCP client** to `https://<your-domain>/sse` with header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+
+> **Note on remote media tools:** `download_media`, `send_file`, and `send_audio_message` read and write files on the container filesystem (`whatsapp-bridge/store/`). Text messaging, contact search, and message history queries work remotely over SSE without local file access.
 
 ## Installation
 

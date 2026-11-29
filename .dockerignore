@@ -1,0 +1,7 @@
+.git
+.gitignore
+example-use.png
+README.md
+whatsapp-mcp-server/.venv
+whatsapp-mcp-server/__pycache__
+whatsapp-bridge/store

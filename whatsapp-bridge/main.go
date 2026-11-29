@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -14,11 +15,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	"rsc.io/qr"
 
 	"bytes"
 
@@ -641,7 +644,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -675,8 +678,68 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+var (
+	qrMu            sync.RWMutex
+	currentQRCode   string
+	currentQRStatus = "starting"
+)
+
+func setQRState(status, code string) {
+	qrMu.Lock()
+	defer qrMu.Unlock()
+	currentQRStatus = status
+	currentQRCode = code
+}
+
+func getQRState() (string, string) {
+	qrMu.RLock()
+	defer qrMu.RUnlock()
+	return currentQRStatus, currentQRCode
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	// Health endpoint
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		status, _ := getQRState()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"status":    "ok",
+			"qr_status": status,
+			"connected": client.IsConnected(),
+		})
+	})
+
+	// QR pairing endpoint
+	http.HandleFunc("/qr", func(w http.ResponseWriter, r *http.Request) {
+		status, code := getQRState()
+		if strings.Contains(r.Header.Get("Accept"), "application/json") {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]string{
+				"status":  status,
+				"qr_code": code,
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if status == "connected" || client.IsConnected() {
+			fmt.Fprint(w, `<!doctype html><html><head><title>WhatsApp Connected</title></head><body style="font-family:sans-serif;text-align:center;padding:3rem;"><h1>WhatsApp Connected</h1><p>Your WhatsApp session is active and ready.</p></body></html>`)
+			return
+		}
+		if code == "" {
+			fmt.Fprintf(w, `<!doctype html><html><head><meta http-equiv="refresh" content="3"><title>WhatsApp QR</title></head><body style="font-family:sans-serif;text-align:center;padding:3rem;"><h1>Waiting for QR code...</h1><p>Status: %s</p></body></html>`, status)
+			return
+		}
+		q, err := qr.Encode(code, qr.L)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to encode QR: %v", err), http.StatusInternalServerError)
+			return
+		}
+		pngB64 := base64.StdEncoding.EncodeToString(q.PNG())
+		fmt.Fprintf(w, `<!doctype html><html><head><meta http-equiv="refresh" content="5"><title>WhatsApp QR</title></head><body style="font-family:sans-serif;text-align:center;padding:3rem;"><h1>Scan QR Code with WhatsApp</h1><p>Open WhatsApp &rarr; Linked Devices &rarr; Link a Device</p><img src="data:image/png;base64,%s" alt="WhatsApp QR Code" style="width:320px;height:320px;image-rendering:pixelated;border:1px solid #ddd;padding:12px;background:#fff;"/></body></html>`, pngB64)
+	})
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -800,14 +863,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -847,11 +910,16 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			setQRState("connected", "")
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			setQRState("logged_out", "")
 		}
 	})
+
+	// Start REST API server early so /health and /qr are available during pairing
+	startRESTServer(client, messageStore, 8080)
 
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
@@ -869,9 +937,11 @@ func main() {
 		// Print QR code for pairing with phone
 		for evt := range qrChan {
 			if evt.Event == "code" {
+				setQRState("waiting_for_qr", evt.Code)
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
 			} else if evt.Event == "success" {
+				setQRState("connected", "")
 				connected <- true
 				break
 			}
@@ -882,6 +952,7 @@ func main() {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
+			setQRState("timeout", "")
 			logger.Errorf("Timeout waiting for QR code scan")
 			return
 		}
@@ -892,6 +963,7 @@ func main() {
 			logger.Errorf("Failed to connect: %v", err)
 			return
 		}
+		setQRState("connected", "")
 		connected <- true
 	}
 
@@ -904,9 +976,6 @@ func main() {
 	}
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
-
-	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -973,7 +1042,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1057,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
